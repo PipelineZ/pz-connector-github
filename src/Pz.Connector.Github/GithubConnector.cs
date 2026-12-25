@@ -7,7 +7,7 @@ using Pz.Connectors.Sdk;
 
 namespace Pz.Connector.Github;
 
-/// <summary>GitHub source connector for pz: reads issues, pull requests, comments, commits, releases, and Actions workflow runs.</summary>
+/// <summary>GitHub source connector for pz: reads issues, pull requests, reviews, comments, commits, releases, Actions workflow runs and jobs, and an owner's repositories.</summary>
 public sealed class GithubConnector : IConnector, ISourceConnector
 {
     private readonly ILoggerFactory _loggerFactory;
@@ -31,7 +31,10 @@ public sealed class GithubConnector : IConnector, ISourceConnector
     public string ConnectionConfigSchema => """
         { "type": "object", "properties": {
             "url": { "type": "string", "format": "uri" },
-            "token": { "type": "string", "writeOnly": true } },
+            "token": { "type": "string", "writeOnly": true },
+            "app_id": { "type": ["string", "integer"] },
+            "installation_id": { "type": ["string", "integer"] },
+            "private_key": { "type": "string", "writeOnly": true } },
           "additionalProperties": false }
         """;
 
@@ -39,7 +42,8 @@ public sealed class GithubConnector : IConnector, ISourceConnector
         { "type": "object", "properties": {
             "entity": { "type": "string" },
             "per_page": { "type": "integer", "minimum": 1, "maximum": 100 },
-            "ref": { "type": "string" } },
+            "ref": { "type": "string" },
+            "lookback_days": { "type": "integer", "minimum": 0, "maximum": 400 } },
           "additionalProperties": false }
         """;
 
@@ -75,6 +79,13 @@ public sealed class GithubConnector : IConnector, ISourceConnector
             var rate = rateLimitDoc.RootElement.GetProperty("rate");
             var remaining = rate.GetProperty("remaining").GetInt64();
             var limit = rate.GetProperty("limit").GetInt64();
+
+            if (connection.App is not null)
+            {
+                // An installation is not a user: GET /user refuses its token.
+                return new ConnectionCheck(true,
+                    $"authenticated as GitHub App installation {connection.App.InstallationId}, {remaining}/{limit} requests remaining");
+            }
 
             if (connection.Token is null)
             {

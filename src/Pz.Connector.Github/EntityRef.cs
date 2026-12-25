@@ -5,7 +5,8 @@ namespace Pz.Connector.Github;
 /// <summary>Parses pz's <c>owner/repo/kind</c> entity addressing into a typed reference. The kind
 /// segment can itself contain a slash (<c>issues/comments</c>, <c>actions/runs</c>), so parsing
 /// takes the first two segments as owner/repo and rejoins everything after them before matching --
-/// never splits the kind on a fixed segment count.</summary>
+/// never splits the kind on a fixed segment count. <c>owner/repos</c> is the one entity that belongs to an
+/// account rather than a repository; its <c>Repo</c> is empty.</summary>
 public readonly partial record struct EntityRef(string Owner, string Repo, GithubEntityKind Kind)
 {
     // Not a security boundary (the request host always comes from BaseAddress, never owner/repo) --
@@ -19,6 +20,12 @@ public readonly partial record struct EntityRef(string Owner, string Repo, Githu
     public static bool TryParse(string entity, out EntityRef result)
     {
         var segments = entity.Split('/');
+        if (segments is [var account, "repos"] && ValidNameSegment().IsMatch(account))
+        {
+            result = new EntityRef(account, "", GithubEntityKind.Repos);
+            return true;
+        }
+
         if (segments.Length < 3)
         {
             result = default;
@@ -40,6 +47,9 @@ public readonly partial record struct EntityRef(string Owner, string Repo, Githu
             "commits" => GithubEntityKind.Commits,
             "releases" => GithubEntityKind.Releases,
             "actions/runs" => GithubEntityKind.ActionsRuns,
+            "actions/jobs" => GithubEntityKind.ActionsJobs,
+            "pulls/comments" => GithubEntityKind.ReviewComments,
+            "pulls/reviews" => GithubEntityKind.Reviews,
             _ => null,
         };
 

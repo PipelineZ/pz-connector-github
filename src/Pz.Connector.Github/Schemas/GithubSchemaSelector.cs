@@ -14,6 +14,10 @@ internal static class GithubSchemaSelector
         GithubEntityKind.Commits => CommitsSchema.Schema,
         GithubEntityKind.Releases => ReleasesSchema.Schema,
         GithubEntityKind.ActionsRuns => ActionsRunsSchema.Schema,
+        GithubEntityKind.ReviewComments => ReviewCommentsSchema.Schema,
+        GithubEntityKind.Reviews => ReviewsSchema.Schema,
+        GithubEntityKind.ActionsJobs => ActionsJobsSchema.Schema,
+        GithubEntityKind.Repos => ReposSchema.Schema,
         _ => throw new NotSupportedException($"unknown entity kind {kind}"),
     };
 }

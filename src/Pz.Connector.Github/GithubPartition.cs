@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
@@ -29,6 +30,20 @@ internal sealed class GithubPartition(
         var stop = false;
         // Captured here: the ambient handle is not guaranteed on whichever thread resumes the iterator.
         var stats = ConnectorStats.Current;
+
+        if (config.Entity.Kind is GithubEntityKind.Reviews or GithubEntityKind.ActionsJobs)
+        {
+            await foreach (var row in ReadChildRowsAsync(stats, ct).ConfigureAwait(false))
+            {
+                builder.AppendRow(row);
+                if (builder.TryTakeBatch(out var batch))
+                {
+                    yield return batch!;
+                }
+            }
+
+            url = null;
+        }
 
         while (url is not null && !stop)
         {
@@ -149,7 +164,48 @@ internal sealed class GithubPartition(
                     var envelope = await DeserializePageAsync(response, GithubJsonContext.Default.ActionsRunsPageDto, ct).ConfigureAwait(false);
                     foreach (var item in envelope?.WorkflowRuns ?? [])
                     {
+                        if (IsBeforeRunFloor(item))
+                        {
+                            stop = true;
+                            break;
+                        }
+
+                        if (IsBefore(item.UpdatedAt, _watermark))
+                        {
+                            continue; // unchanged since the last read, not a stop: the list is by creation
+                        }
+
                         builder.AppendRow(ActionsRunsSchema.ToRow(item));
+                        if (builder.TryTakeBatch(out var batch))
+                        {
+                            yield return batch!;
+                        }
+                    }
+
+                    break;
+                }
+
+                case GithubEntityKind.ReviewComments:
+                {
+                    var items = await DeserializePageAsync(response, GithubJsonContext.Default.ReviewCommentDtoArray, ct).ConfigureAwait(false);
+                    foreach (var item in items)
+                    {
+                        builder.AppendRow(ReviewCommentsSchema.ToRow(item));
+                        if (builder.TryTakeBatch(out var batch))
+                        {
+                            yield return batch!;
+                        }
+                    }
+
+                    break;
+                }
+
+                case GithubEntityKind.Repos:
+                {
+                    var items = await DeserializePageAsync(response, GithubJsonContext.Default.RepoListItemDtoArray, ct).ConfigureAwait(false);
+                    foreach (var item in items)
+                    {
+                        builder.AppendRow(ReposSchema.ToRow(item));
                         if (builder.TryTakeBatch(out var batch))
                         {
                             yield return batch!;
@@ -173,6 +229,148 @@ internal sealed class GithubPartition(
         }
     }
 
+    /// <summary>Reviews and jobs have no list of their own: GitHub serves them per pull request and per
+    /// workflow run. So the parents that changed since the watermark are listed first, then each one's
+    /// children are read.
+    ///
+    /// The read ends at the moment it began, by GitHub's clock. The next run starts from the newest
+    /// timestamp seen here, so a child that lands on one parent while another is being read would push
+    /// that point past siblings nobody has looked at. Such a child is left for the next run.</summary>
+    private async IAsyncEnumerable<object?[]> ReadChildRowsAsync(IConnectorStats stats, [EnumeratorCancellation] CancellationToken ct)
+    {
+        var repo = $"repos/{config.Entity.Owner}/{config.Entity.Repo}";
+        if (config.Entity.Kind == GithubEntityKind.Reviews)
+        {
+            var (pulls, startedAt) = await ChangedPullsAsync(repo, stats, ct).ConfigureAwait(false);
+            foreach (var number in pulls)
+            {
+                await foreach (var page in PagesAsync($"{repo}/pulls/{number}/reviews?per_page={config.PerPage}",
+                    GithubJsonContext.Default.ReviewDtoArray, stats, ct).ConfigureAwait(false))
+                {
+                    foreach (var review in page.Items.Where(r => InWindow(r.SubmittedAt, startedAt)))
+                    {
+                        yield return ReviewsSchema.ToRow(number, review);
+                    }
+                }
+            }
+        }
+        else
+        {
+            var (runs, startedAt) = await ChangedRunsAsync(repo, stats, ct).ConfigureAwait(false);
+            foreach (var run in runs)
+            {
+                // filter=all: a re-run adds an attempt, and the earlier attempts' jobs are rows too.
+                await foreach (var page in PagesAsync($"{repo}/actions/runs/{run}/jobs?filter=all&per_page={config.PerPage}",
+                    GithubJsonContext.Default.ActionsJobsPageDto, stats, ct, missingIsEmpty: true).ConfigureAwait(false))
+                {
+                    foreach (var job in (page.Items.Jobs ?? []).Where(j => InWindow(j.CompletedAt, startedAt)))
+                    {
+                        yield return ActionsJobsSchema.ToRow(job);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>Pull requests updated since the watermark; a review updates its pull request. An update
+    /// during the walk moves a pull request to the front of the list, behind the page being read, so the
+    /// front is read again at the end for anything that moved there unseen.</summary>
+    private async Task<(IReadOnlyCollection<int> Numbers, DateTimeOffset StartedAt)> ChangedPullsAsync(
+        string repo, IConnectorStats stats, CancellationToken ct)
+    {
+        var url = $"{repo}/pulls?state=all&sort=updated&direction=desc&per_page={config.PerPage}";
+        var numbers = new HashSet<int>();
+        var startedAt = await WalkAsync(_watermark).ConfigureAwait(false);
+        await WalkAsync(startedAt.AddSeconds(-1)).ConfigureAwait(false);
+        return (numbers, startedAt);
+
+        async Task<DateTimeOffset> WalkAsync(DateTimeOffset? downTo)
+        {
+            DateTimeOffset? first = null;
+            await foreach (var page in PagesAsync(url, GithubJsonContext.Default.PullDtoArray, stats, ct).ConfigureAwait(false))
+            {
+                first ??= page.ServedAt;
+                foreach (var pull in page.Items)
+                {
+                    if (IsAtOrBefore(pull.UpdatedAt, downTo))
+                    {
+                        return first.Value;
+                    }
+
+                    numbers.Add(pull.Number);
+                }
+            }
+
+            return first ?? timeProvider.GetUtcNow();
+        }
+    }
+
+    /// <summary>Runs that changed since the watermark, and every unfinished one: a job that finishes does
+    /// not have to touch its run until the whole run is done.</summary>
+    private async Task<(IReadOnlyCollection<long> Runs, DateTimeOffset StartedAt)> ChangedRunsAsync(
+        string repo, IConnectorStats stats, CancellationToken ct)
+    {
+        var ids = new HashSet<long>();
+        DateTimeOffset? startedAt = null;
+        await foreach (var page in PagesAsync($"{repo}/actions/runs?per_page={config.PerPage}",
+            GithubJsonContext.Default.ActionsRunsPageDto, stats, ct).ConfigureAwait(false))
+        {
+            startedAt ??= page.ServedAt;
+            foreach (var run in page.Items.WorkflowRuns ?? [])
+            {
+                if (IsBeforeRunFloor(run))
+                {
+                    return (ids, startedAt.Value);
+                }
+
+                if (run.Status != "completed" || !IsBefore(run.UpdatedAt, _watermark))
+                {
+                    ids.Add(run.Id);
+                }
+            }
+        }
+
+        return (ids, startedAt ?? timeProvider.GetUtcNow());
+    }
+
+    private async IAsyncEnumerable<(T Items, DateTimeOffset ServedAt)> PagesAsync<T>(string firstUrl, JsonTypeInfo<T> typeInfo,
+        IConnectorStats stats, [EnumeratorCancellation] CancellationToken ct, bool missingIsEmpty = false)
+        where T : class
+    {
+        string? url = firstUrl;
+        while (url is not null)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var response = await GetPageAsync(url, stats, ct, missingIsEmpty).ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                yield break;
+            }
+
+            GithubRateLimit.ReportSuccess(stats);
+            if (await DeserializePageAsync(response, typeInfo, ct).ConfigureAwait(false) is { } items)
+            {
+                yield return (items, response.Headers.Date ?? timeProvider.GetUtcNow());
+            }
+
+            url = LinkHeaderPaginator.NextUrl(response);
+        }
+    }
+
+    /// <summary>After the watermark and before the read began. A child with no timestamp yet (a job still
+    /// running) is kept: it moves no watermark.</summary>
+    private bool InWindow(string? timestamp, DateTimeOffset startedAt) =>
+        GithubTimestamps.Parse(timestamp) is not { } at || (at < startedAt && !(at <= _watermark));
+
+    /// <summary>The runs list is newest-created-first and has no "updated since" filter, so an incremental
+    /// read walks back <c>lookback_days</c> past the watermark to find runs that finished after it. The
+    /// list's own <c>created</c> filter is not used: with it GitHub returns at most 1,000 runs.</summary>
+    private bool IsBeforeRunFloor(ActionsRunDto run) =>
+        IsBefore(run.CreatedAt, _watermark?.AddDays(-config.LookbackDays));
+
+    private static bool IsBefore(string? itemTimestamp, DateTimeOffset? bound) =>
+        GithubTimestamps.Parse(itemTimestamp) < bound;
+
     private string BuildInitialUrl(string? watermarkIso)
     {
         var owner = config.Entity.Owner;
@@ -195,8 +393,13 @@ internal sealed class GithubPartition(
             GithubEntityKind.Releases =>
                 $"repos/{owner}/{repo}/releases?per_page={perPage}",
             GithubEntityKind.ActionsRuns =>
-                $"repos/{owner}/{repo}/actions/runs?per_page={perPage}"
-                + (watermarkIso is null ? "" : $"&created={Uri.EscapeDataString(">=" + watermarkIso)}"),
+                $"repos/{owner}/{repo}/actions/runs?per_page={perPage}",
+            GithubEntityKind.ReviewComments =>
+                $"repos/{owner}/{repo}/pulls/comments?sort=updated&direction=asc&per_page={perPage}"
+                + (watermarkIso is null ? "" : $"&since={watermarkIso}"),
+            GithubEntityKind.Repos =>
+                $"{resolvedRef}/repos?sort=full_name&direction=asc&per_page={perPage}",
+            GithubEntityKind.Reviews or GithubEntityKind.ActionsJobs => "", // read per parent
             _ => throw new NotSupportedException($"unknown entity kind {config.Entity.Kind}"),
         };
     }
@@ -206,7 +409,8 @@ internal sealed class GithubPartition(
     /// <see cref="GithubErrors.FromResponseAsync"/>; a transport failure (no HTTP answer at all) is
     /// wrapped via <see cref="GithubErrors.Wrap"/> so the engine can tell it apart from a genuine
     /// application error. The caller's own cancellation is never wrapped.</summary>
-    private async Task<HttpResponseMessage> GetPageAsync(string url, IConnectorStats stats, CancellationToken ct)
+    private async Task<HttpResponseMessage> GetPageAsync(string url, IConnectorStats stats, CancellationToken ct,
+        bool missingIsEmpty = false)
     {
         HttpResponseMessage response;
         try
@@ -222,7 +426,8 @@ internal sealed class GithubPartition(
             throw GithubErrors.Wrap(ex, redactor, Context());
         }
 
-        if (!response.IsSuccessStatusCode)
+        // A workflow run can be deleted between being listed and being read.
+        if (!response.IsSuccessStatusCode && !(missingIsEmpty && response.StatusCode == HttpStatusCode.NotFound))
         {
             using (response)
             {
@@ -258,7 +463,9 @@ internal sealed class GithubPartition(
     }
 
     private string Context() =>
-        $"reading {config.Entity.Owner}/{config.Entity.Repo}/{GithubDatasetConfig.KindName(config.Entity.Kind)}";
+        config.Entity.Kind == GithubEntityKind.Repos
+            ? $"reading {config.Entity.Owner}/repos"
+            : $"reading {config.Entity.Owner}/{config.Entity.Repo}/{GithubDatasetConfig.KindName(config.Entity.Kind)}";
 
     /// <summary>Compares one row's timestamp column against the watermark for the client-side early
     /// stop (pulls/releases, on `updated_at`/`created_at` respectively). A missing watermark or an
@@ -287,6 +494,14 @@ internal sealed class GithubPartition(
     /// unclassified <see cref="FormatException"/>.</summary>
     private static DateTimeOffset? ParseWatermark(DatasetSpec spec, GithubEntityKind kind, GithubRedactor redactor)
     {
+        // A push does not change a repository's updated_at, and a new description does not change its
+        // pushed_at, so stopping at either would miss the other. The list is one request per hundred
+        // repositories: it is read whole, and the pipeline's own predicate applies whichever it names.
+        if (kind == GithubEntityKind.Repos && (spec.WatermarkCursor is null or "updated_at" or "pushed_at"))
+        {
+            return null;
+        }
+
         var cursorColumn = WatermarkColumn(kind);
 
         if (spec.WatermarkCursor is not null
@@ -326,6 +541,10 @@ internal sealed class GithubPartition(
         GithubEntityKind.Commits => "committed_at",
         GithubEntityKind.Releases => "created_at",
         GithubEntityKind.ActionsRuns => "updated_at",
+        GithubEntityKind.ReviewComments => "updated_at",
+        GithubEntityKind.Reviews => "submitted_at",
+        GithubEntityKind.ActionsJobs => "completed_at",
+        GithubEntityKind.Repos => "updated_at",
         _ => throw new NotSupportedException($"unknown entity kind {kind}"),
     };
 }

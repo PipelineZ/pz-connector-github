@@ -111,7 +111,7 @@ public sealed class GithubConnectionConfigTests
         var config = GithubConnectionConfig.Parse(Config(new() { ["bogus"] = "x" }), errors);
 
         Assert.Null(config);
-        Assert.Contains("unknown connection key 'bogus'; known keys: url, token", errors);
+        Assert.Contains("unknown connection key 'bogus'; known keys: url, token, app_id, installation_id, private_key", errors);
     }
 
     [Fact]

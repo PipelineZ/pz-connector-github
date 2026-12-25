@@ -15,13 +15,16 @@ internal sealed partial class GithubRedactor
 
     public static readonly GithubRedactor None = new([]);
 
-    private readonly string[] _secrets;
+    private volatile string[] _secrets;
 
     public GithubRedactor(IReadOnlyList<string> secrets)
     {
         _secrets = secrets.Where(s => s.Length >= 3).Distinct(StringComparer.Ordinal)
             .OrderByDescending(s => s.Length).ToArray();
     }
+
+    /// <summary>Registers a secret that did not exist when the connection was parsed: an installation token.</summary>
+    public void Add(string secret) => _secrets = [.. _secrets.Append(secret).OrderByDescending(s => s.Length)];
 
     public string Redact(string text)
     {

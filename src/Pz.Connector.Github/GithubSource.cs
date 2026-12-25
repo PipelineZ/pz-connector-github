@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.Logging;
 using Pz.Connectors.Abstractions;
 
@@ -35,6 +36,11 @@ internal sealed class GithubSource(GithubConnectionConfig connection, HttpClient
             resolvedRef = await ResolveDefaultBranchAsync(dataset.Entity.Owner, dataset.Entity.Repo, ct).ConfigureAwait(false);
         }
 
+        if (dataset.Entity.Kind == GithubEntityKind.Repos)
+        {
+            resolvedRef = await ResolveOwnerPathAsync(dataset.Entity.Owner, ct).ConfigureAwait(false);
+        }
+
         logger.LogDebug("github: dataset {Dataset}: planned one partition for {Owner}/{Repo}/{Kind}",
             spec.Dataset, dataset.Entity.Owner, dataset.Entity.Repo, GithubDatasetConfig.KindName(dataset.Entity.Kind));
 
@@ -63,14 +69,26 @@ internal sealed class GithubSource(GithubConnectionConfig connection, HttpClient
     /// implicit choice. One request per <see cref="PlanReadAsync"/> call -- no cross-call caching, since
     /// nothing in the spec asks for one and a stale cached branch would be a correctness bug, not an
     /// optimization.</summary>
-    private async Task<string?> ResolveDefaultBranchAsync(string owner, string repo, CancellationToken ct)
+    private async Task<string?> ResolveDefaultBranchAsync(string owner, string repo, CancellationToken ct) =>
+        (await GetAsync($"repos/{owner}/{repo}", GithubJsonContext.Default.RepoDto,
+            $"resolving default branch for {owner}/{repo}", ct).ConfigureAwait(false))?.DefaultBranch;
+
+    /// <summary>An organization's own path lists every repository the credential can see; the user path,
+    /// which also answers for an organization, lists only the public ones.</summary>
+    private async Task<string> ResolveOwnerPathAsync(string owner, CancellationToken ct)
     {
-        var context = $"resolving default branch for {owner}/{repo}";
+        var dto = await GetAsync($"users/{owner}", GithubJsonContext.Default.OwnerDto, $"looking up {owner}", ct).ConfigureAwait(false);
+        return dto?.Type == "Organization" ? $"orgs/{owner}" : $"users/{owner}";
+    }
+
+    private async Task<T?> GetAsync<T>(string path, JsonTypeInfo<T> typeInfo, string context, CancellationToken ct)
+        where T : class
+    {
 
         HttpResponseMessage response;
         try
         {
-            response = await client.GetAsync($"repos/{owner}/{repo}", ct).ConfigureAwait(false);
+            response = await client.GetAsync(path, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -94,9 +112,7 @@ internal sealed class GithubSource(GithubConnectionConfig connection, HttpClient
             try
             {
                 var body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                var repoDto = await JsonSerializer.DeserializeAsync(body, GithubJsonContext.Default.RepoDto, ct)
-                    .ConfigureAwait(false);
-                return repoDto?.DefaultBranch;
+                return await JsonSerializer.DeserializeAsync(body, typeInfo, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
