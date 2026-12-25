@@ -50,6 +50,26 @@ public sealed class EntityRefTests
         Assert.Equal(GithubEntityKind.ActionsRuns, result.Kind);
     }
 
+    [Theory]
+    [InlineData("PipelineZ/pz/pulls/reviews", GithubEntityKind.Reviews)]
+    [InlineData("PipelineZ/pz/pulls/comments", GithubEntityKind.ReviewComments)]
+    [InlineData("PipelineZ/pz/actions/jobs", GithubEntityKind.ActionsJobs)]
+    [InlineData("PipelineZ/pz/pulls", GithubEntityKind.Pulls)]
+    public void Two_segment_kinds_parse(string entity, GithubEntityKind kind)
+    {
+        Assert.True(EntityRef.TryParse(entity, out var result));
+        Assert.Equal(new EntityRef("PipelineZ", "pz", kind), result);
+    }
+
+    [Fact]
+    public void Repos_belongs_to_the_owner_alone()
+    {
+        Assert.True(EntityRef.TryParse("PipelineZ/repos", out var result));
+        Assert.Equal(new EntityRef("PipelineZ", "", GithubEntityKind.Repos), result);
+        Assert.False(EntityRef.TryParse("Pipe?line/repos", out _));
+        Assert.False(EntityRef.TryParse("PipelineZ/pz/repos", out _));
+    }
+
     [Fact]
     public void Fewer_than_three_segments_fails()
     {

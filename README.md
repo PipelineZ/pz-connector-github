@@ -2,8 +2,8 @@
 
 GitHub source for [PipelineZ](https://pipelinez.dev) (`pz`), served out of process. One connection
 is one GitHub host (github.com or a GHES instance); a dataset is one repository's issues, pull
-requests, issue/PR comments, commits, releases, or Actions workflow runs, addressed the way GitHub
-itself addresses them. Source only -- there is no write side (see Non-goals in the design spec).
+requests, reviews, comments, commits, releases, or Actions workflow runs and jobs, addressed the way
+GitHub itself addresses them, or an owner's list of repositories. Source only: there is no write side.
 
 ## Installation
 
@@ -35,6 +35,20 @@ gh:
   token: ${GITHUB_TOKEN}          # optional; omit for unauthenticated public-repo reads (60 req/hr)
 ```
 
+Or sign in as a GitHub App, which has its own rate limit and belongs to no person:
+
+```yaml
+gh:
+  connector: github
+  app_id: 123456
+  installation_id: 78901234       # the number at the end of the installation's settings URL
+  private_key: ${GITHUB_APP_KEY}  # the whole .pem text; line breaks may be written as \n
+```
+
+The three keys go together and never beside `token`. The connector trades the key for an installation
+token and renews it before it expires, so a read may run longer than the hour one token lasts. The app
+needs read access to what you read: issues, pull requests, contents, actions, metadata.
+
 `url`, if present, must be an absolute `http`/`https` URI with no trailing slash (normalized if one
 is given). `token`, if present, must be non-empty. Unknown keys are refused, naming the known ones.
 
@@ -47,18 +61,25 @@ equivalent. `token` is redacted from every error, including `Authorization: Bear
 ## Entity addressing
 
 An entity name is `{owner}/{repo}/{kind}`, split on `/`: the first two segments are `owner` and
-`repo`; every remaining segment, rejoined with `/`, is matched case-sensitively against six kind
-strings (`issues/comments` and `actions/runs` are themselves two segments). Any other kind string is
+`repo`; every remaining segment, rejoined with `/`, is matched case-sensitively against the kinds
+below, some of which are themselves two segments. `{owner}/repos` is the one entity without a repo. Any other kind string is
 refused at compile time.
 
 | kind | what it reads |
 |---|---|
 | `issues` | the repo's issues (pull requests are filtered out of this feed; see `pulls`) |
 | `pulls` | the repo's pull requests |
+| `pulls/reviews` | reviews of the repo's pull requests |
+| `pulls/comments` | review comments: the ones on a line of a pull request's diff |
 | `issues/comments` | comments on any issue or pull request in the repo |
 | `commits` | commit history of one ref (default: the repo's default branch) |
 | `releases` | the repo's releases |
 | `actions/runs` | Actions workflow runs |
+| `actions/jobs` | the jobs of those runs, every attempt included |
+
+| entity | what it reads |
+|---|---|
+| `{owner}/repos` | the repositories of an organization or a user. Private ones are listed only for an organization |
 
 ```yaml
   entities:
@@ -70,6 +91,10 @@ refused at compile time.
       read:
         entity: PipelineZ/pz/commits
         ref: main                     # commits only; optional, defaults to the repo's default branch
+    pz_runs:
+      read:
+        entity: PipelineZ/pz/actions/runs
+        lookback_days: 7              # actions/runs and actions/jobs only; optional, 0..400, default 7
 ```
 
 `entity:` lets the pz entity name differ from the GitHub path. `ref:` is only valid on a `commits`
@@ -177,6 +202,54 @@ resolved once via `GET /repos/{o}/{r}` at plan-read time, i.e. inside `PlanReadA
 | `created_at` / `updated_at` / `run_started_at` | same | Timestamp |
 | `html_url` | `html_url` | String |
 
+### `pulls/reviews`
+
+| column | source | type |
+|---|---|---|
+| `id` | `id` | Int64 |
+| `pull_number` | the pull request the review was read from | Int32 |
+| `author` | `user.login` | String |
+| `state` | `state` (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`) | String |
+| `body` / `commit_id` | same | String |
+| `submitted_at` | `submitted_at` | Timestamp |
+| `html_url` | `html_url` | String |
+
+### `pulls/comments`
+
+| column | source | type |
+|---|---|---|
+| `id` | `id` | Int64 |
+| `pull_number` | parsed from the trailing path segment of `pull_request_url` | Int32 |
+| `review_id` / `in_reply_to_id` | `pull_request_review_id` / `in_reply_to_id` | Int64 |
+| `author` | `user.login` | String |
+| `body` / `path` / `commit_id` | same | String |
+| `line` | `line`; null once the diff is outdated | Int32 |
+| `created_at` / `updated_at` | same | Timestamp |
+| `html_url` | `html_url` | String |
+
+### `actions/jobs`
+
+| column | source | type |
+|---|---|---|
+| `id` / `run_id` | same | Int64 |
+| `run_attempt` | `run_attempt` | Int32 |
+| `workflow_name` / `name` / `status` / `conclusion` | same | String |
+| `head_branch` / `head_sha` / `runner_name` | same | String |
+| `created_at` / `started_at` / `completed_at` | same | Timestamp |
+| `html_url` | `html_url` | String |
+
+### `{owner}/repos`
+
+| column | source | type |
+|---|---|---|
+| `id` | `id` | Int64 |
+| `name` / `full_name` / `description` / `default_branch` / `language` | same | String |
+| `private` / `fork` / `archived` | same | Boolean |
+| `stars` / `forks` / `open_issues` | `stargazers_count` / `forks_count` / `open_issues_count` | Int32 |
+| `size_kb` | `size` | Int64 |
+| `created_at` / `updated_at` / `pushed_at` | same | Timestamp |
+| `html_url` | `html_url` | String |
+
 ## Watermarks
 
 Every watermark below is a lower bound only (`where <col> > {{ watermark(s, e) }}`); no `BoundedWindow`
@@ -189,14 +262,22 @@ capability, no `ColumnPruning`.
 | `issues/comments` | `updated_at` | server-side `since` filter |
 | `commits` | `committed_at` | server-side `since` filter against `commit.committer.date`; commits are immutable once landed, so this is a safe append-oriented cursor |
 | `releases` | `created_at` | **no filter param at all** -- paged newest-`created_at`-first, same early-stop as `pulls` |
-| `actions/runs` | `updated_at` | server-side range filter (`created=>=<ts>`) narrows the scan; `updated_at` (not `created_at`) is the cursor because a run's `status`/`conclusion` keep changing after creation, and updated-in-place rows inside the window are re-emitted **as long as the run's `created_at` is still at or after the watermark floor** |
+| `pulls/comments` | `updated_at` | server-side `since` filter |
+| `{owner}/repos` | `updated_at` or `pushed_at` | the whole list is read each time (one request per 100 repositories) and the pipeline's predicate filters it. A push moves only `pushed_at` |
+| `actions/runs` | `updated_at` | paged newest-created-first, back to `lookback_days` before the watermark; runs not updated since the watermark are dropped |
+| `pulls/reviews` | `submitted_at` | read per pull request updated since the watermark |
+| `actions/jobs` | `completed_at` | read per run that changed since the watermark or is unfinished, over the same range as `actions/runs` |
 
-**Known limitation (`actions/runs`):** the `created>=<watermark>` server-side filter can permanently
-miss a run's final state. A run created *before* the watermark, but which is still updating (e.g.
-`status: in_progress`) when the watermark advances past its `created_at`, will not be re-read on a
-later incremental run -- its final `status`/`conclusion` can go stale in the warehouse forever. Use
-`pz run --full-refresh` periodically if you need guaranteed-fresh terminal states for older runs.
-This is a known v1 trade-off, not a bug; a safety-window fix is tracked as a future improvement.
+**Runs that finish late.** A run is listed by when it was created, and its `status` and `conclusion` change
+after that. `lookback_days` is how far behind the watermark an incremental read still looks for such
+runs. One that takes longer than that to finish, or is re-run later than that, is not seen again; raise
+the number if yours do. Merge on `id`, because a run is read again each time it changes.
+
+**Reviews and jobs cost requests.** GitHub has no list of either, so each changed pull request or run is
+one more request (more if it has over `per_page` children). A first read of a repository with 5,000
+pull requests makes over 5,000 requests, which is a whole hour's limit for a token. Every such read
+ends at the moment it began: a review or a job that lands while it runs is left for the next run, so
+the watermark never passes one that was not read.
 
 ## Rate limiting
 

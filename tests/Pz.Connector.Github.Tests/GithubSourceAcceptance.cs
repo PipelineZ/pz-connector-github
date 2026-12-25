@@ -214,8 +214,8 @@ public sealed class GithubSourceAcceptance : IAsyncLifetime
     // `since` filters (issues, comments, commits) are strictly-greater, matching GitHub's own
     // documented "updated/committed after this time" semantics, so index 14 itself is excluded --
     // rows 15..29 (15 rows) survive, minus the 2 pull-request-shaped issues among them (15, 25).
-    // Actions runs uses `created=>=<iso>`, an inclusive lower bound, so index 14 itself survives:
-    // rows 14..29 (16 rows). Pulls/releases apply the watermark client-side with the same
+    // Actions runs are filtered here, on `updated_at`, and a run updated exactly at the watermark is
+    // kept: rows 14..29 (16 rows). Pulls/releases apply the watermark client-side with the same
     // strictly-greater rule as the server-side kinds (rows 15..29, 15 rows).
 
     [Fact]
@@ -254,7 +254,7 @@ public sealed class GithubSourceAcceptance : IAsyncLifetime
         var watermark = FixtureRepo.TimestampAt(14).ToString("yyyy-MM-ddTHH:mm:ss.ffffff");
         var (_, rows) = await ReadAllAsync("fixture/repo/actions/runs", watermarkValue: watermark);
 
-        Assert.Equal(16, rows.Count); // inclusive: the `created=>=` server filter keeps index 14 itself
+        Assert.Equal(16, rows.Count); // inclusive: a run updated exactly at the watermark is kept
         Assert.All(rows, r => Assert.True(((DateTimeOffset)r["created_at"]!) >= FixtureRepo.TimestampAt(14)));
     }
 

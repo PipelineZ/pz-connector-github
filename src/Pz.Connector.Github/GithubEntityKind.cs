@@ -10,4 +10,8 @@ public enum GithubEntityKind
     Commits,
     Releases,
     ActionsRuns,
+    ReviewComments,
+    Reviews,
+    ActionsJobs,
+    Repos,
 }

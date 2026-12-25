@@ -250,14 +250,13 @@ public sealed class GithubPartitionTests
         batch.Dispose();
     }
 
-    // ---- ActionsRuns: created=>=<iso>, server-side filtered, no client-side stop ----
+    // ---- ActionsRuns: no created= filter, which would cap the list at 1,000 runs ----
 
     [Fact]
-    public async Task ActionsRuns_builds_created_ge_param()
+    public async Task ActionsRuns_never_sends_a_created_param_even_with_a_watermark()
     {
-        var expectedCreated = Uri.EscapeDataString(">=2026-01-01T00:00:00Z");
         var handler = new FakeHandler();
-        handler.Map($"/repos/acme/widgets/actions/runs?per_page=100&created={expectedCreated}",
+        handler.Map("/repos/acme/widgets/actions/runs?per_page=100",
             FakeHandler.Json(HttpStatusCode.OK, """
                 {"total_count":1,"workflow_runs":[
                   {"id":1,"name":"ci","run_number":1,"head_branch":"main","head_sha":"abc","event":"push",

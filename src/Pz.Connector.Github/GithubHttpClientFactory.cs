@@ -13,7 +13,7 @@ internal static class GithubHttpClientFactory
     private static readonly string Version = typeof(GithubHttpClientFactory).Assembly
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0";
 
-    public static HttpClient Create(GithubConnectionConfig config, RemoteCalls? remote = null)
+    public static HttpClient Create(GithubConnectionConfig config, RemoteCalls? remote = null, HttpMessageHandler? transport = null)
     {
         // A base URI's path is REPLACED (not appended to) when combined with an absolute-path
         // reference (RFC 3986 §5.3) -- so a GHES base carrying a path (`https://ghe.example.com/api/v3`)
@@ -21,7 +21,14 @@ internal static class GithubHttpClientFactory
         // trailing slash here, paired with every request path in this connector being relative (no
         // leading '/'), makes every request APPEND to the base path instead.
         var baseUri = new Uri(config.Url.AbsoluteUri.TrimEnd('/') + "/");
-        var client = new HttpClient(remote is null ? new SocketsHttpHandler() : remote.HttpHandler(new SocketsHttpHandler()))
+        transport ??= new SocketsHttpHandler();
+        var handler = remote is null ? transport : remote.HttpHandler(transport);
+        if (config.App is not null)
+        {
+            handler = new GithubAppAuthHandler(handler, config.App, baseUri, config.Redactor, TimeProvider.System);
+        }
+
+        var client = new HttpClient(handler)
         {
             BaseAddress = baseUri,
         };

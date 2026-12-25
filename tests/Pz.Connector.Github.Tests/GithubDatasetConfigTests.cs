@@ -123,8 +123,8 @@ public sealed class GithubDatasetConfigTests
         Assert.Null(config);
         Assert.Contains(
             "dataset 'not-a-valid-entity': 'entity' value 'not-a-valid-entity' is not a valid GitHub entity " +
-            "reference (expected '{owner}/{repo}/{kind}' where kind is one of: issues, pulls, issues/comments, " +
-            "commits, releases, actions/runs)", errors);
+            "reference (expected '{owner}/{repo}/{kind}' where kind is one of: issues, pulls, pulls/comments, pulls/reviews, issues/comments, " +
+            "commits, releases, actions/runs, actions/jobs; or '{owner}/repos')", errors);
     }
 
     [Fact]
@@ -145,7 +145,7 @@ public sealed class GithubDatasetConfigTests
 
         Assert.Null(config);
         Assert.Contains(
-            "dataset 'PipelineZ/pz/issues': unknown read option 'bogus'; known: entity, per_page, ref", errors);
+            "dataset 'PipelineZ/pz/issues': unknown read option 'bogus'; known: entity, per_page, ref, lookback_days", errors);
     }
 
     [Fact]

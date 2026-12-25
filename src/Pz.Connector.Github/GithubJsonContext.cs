@@ -30,6 +30,13 @@ namespace Pz.Connector.Github;
 [JsonSerializable(typeof(ReleaseDto[]))]
 [JsonSerializable(typeof(ActionsRunDto[]))]
 [JsonSerializable(typeof(ActionsRunsPageDto))]
+[JsonSerializable(typeof(ReviewCommentDto[]))]
+[JsonSerializable(typeof(ReviewDto[]))]
+[JsonSerializable(typeof(ActionsJobsPageDto))]
+[JsonSerializable(typeof(RepoListItemDto[]))]
+[JsonSerializable(typeof(OwnerDto))]
+[JsonSerializable(typeof(InstallationTokenDto))]
+[JsonSerializable(typeof(string))]
 internal sealed partial class GithubJsonContext : JsonSerializerContext;
 
 /// <summary>The repo-detail lookup used only to resolve a commits dataset's default branch when no

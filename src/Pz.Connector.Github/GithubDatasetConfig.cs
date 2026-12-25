@@ -8,9 +8,12 @@ namespace Pz.Connector.Github;
 /// entity). Follows <c>GithubConnectionConfig</c>'s parse-and-aggregate discipline -- every field is
 /// validated before returning, and a single <see cref="List{T}"/> collects every error rather than
 /// failing fast.</summary>
-internal sealed record GithubDatasetConfig(EntityRef Entity, int PerPage, string? Ref)
+internal sealed record GithubDatasetConfig(EntityRef Entity, int PerPage, string? Ref,
+    int LookbackDays = GithubDatasetConfig.DefaultLookbackDays)
 {
-    private static readonly string[] KnownKeys = ["entity", "per_page", "ref"];
+    private static readonly string[] KnownKeys = ["entity", "per_page", "ref", "lookback_days"];
+
+    internal const int DefaultLookbackDays = 7;
 
     public static GithubDatasetConfig? Parse(DatasetSpec spec, List<string> errors)
     {
@@ -18,7 +21,7 @@ internal sealed record GithubDatasetConfig(EntityRef Entity, int PerPage, string
 
         foreach (var key in spec.Options.Keys.Where(k => !KnownKeys.Contains(k, StringComparer.Ordinal)))
         {
-            errors.Add($"dataset '{spec.Dataset}': unknown read option '{key}'; known: entity, per_page, ref");
+            errors.Add($"dataset '{spec.Dataset}': unknown read option '{key}'; known: {string.Join(", ", KnownKeys)}");
         }
 
         var entityValue = spec.Dataset;
@@ -32,7 +35,8 @@ internal sealed record GithubDatasetConfig(EntityRef Entity, int PerPage, string
         {
             errors.Add($"dataset '{spec.Dataset}': 'entity' value '{entityValue}' is not a valid GitHub " +
                 "entity reference (expected '{owner}/{repo}/{kind}' where kind is one of: issues, pulls, " +
-                "issues/comments, commits, releases, actions/runs)");
+                "pulls/comments, pulls/reviews, issues/comments, commits, releases, actions/runs, actions/jobs; " +
+                "or '{owner}/repos')");
         }
 
         var perPage = 100;
@@ -84,7 +88,21 @@ internal sealed record GithubDatasetConfig(EntityRef Entity, int PerPage, string
             }
         }
 
-        return errors.Count == start ? new GithubDatasetConfig(entity, perPage, refValue) : null;
+        var lookbackDays = DefaultLookbackDays;
+        if (entityOk && spec.Options.TryGetValue("lookback_days", out var lookbackRaw) && lookbackRaw is not null)
+        {
+            if (entity.Kind is not (GithubEntityKind.ActionsRuns or GithubEntityKind.ActionsJobs))
+            {
+                errors.Add($"dataset '{spec.Dataset}': 'lookback_days' is only valid for actions/runs and actions/jobs, not {KindName(entity.Kind)}");
+            }
+            else if (!int.TryParse(Convert.ToString(lookbackRaw, CultureInfo.InvariantCulture), NumberStyles.None,
+                         CultureInfo.InvariantCulture, out lookbackDays) || lookbackDays > 400)
+            {
+                errors.Add($"dataset '{spec.Dataset}': 'lookback_days' must be a whole number from 0 to 400; got '{lookbackRaw}'");
+            }
+        }
+
+        return errors.Count == start ? new GithubDatasetConfig(entity, perPage, refValue, lookbackDays) : null;
     }
 
     /// <summary>The entity-reference kind string for <paramref name="kind"/>, matching the segment
@@ -99,6 +117,10 @@ internal sealed record GithubDatasetConfig(EntityRef Entity, int PerPage, string
         GithubEntityKind.Commits => "commits",
         GithubEntityKind.Releases => "releases",
         GithubEntityKind.ActionsRuns => "actions/runs",
+        GithubEntityKind.ActionsJobs => "actions/jobs",
+        GithubEntityKind.ReviewComments => "pulls/comments",
+        GithubEntityKind.Reviews => "pulls/reviews",
+        GithubEntityKind.Repos => "repos",
         _ => kind.ToString(),
     };
 }
