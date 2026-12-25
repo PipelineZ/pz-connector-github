@@ -31,7 +31,7 @@ public sealed class GithubConnector : IConnector, ISourceConnector
     public string ConnectionConfigSchema => """
         { "type": "object", "properties": {
             "url": { "type": "string", "format": "uri" },
-            "token": { "type": "string" } },
+            "token": { "type": "string", "writeOnly": true } },
           "additionalProperties": false }
         """;
 
